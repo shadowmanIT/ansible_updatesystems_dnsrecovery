@@ -1,0 +1,44 @@
+---
+- name: RHEL Update Block
+  block:
+    - name: Create temp repo directory
+      ansible.builtin.file:
+        path: /etc/yum.repos.d/temp
+        state: directory
+        mode: '0755'
+
+    - name: Stage RedHat repo only
+      ansible.builtin.shell: |
+        mv /etc/yum.repos.d/*.repo /etc/yum.repos.d/temp/
+        cp /etc/yum.repos.d/temp/redhat.repo /etc/yum.repos.d/
+      ignore_errors: true
+
+    - name: Run Full System Update
+      ansible.builtin.dnf:
+        name: "*"
+        state: latest
+        allowerasing: true
+        nobest: true
+      register: dnf_result
+
+    - name: Set Success Facts
+      ansible.builtin.set_fact:
+        update_status: "SUCCESS"
+        update_detail: "Updated {{ dnf_result.results | length if dnf_result.results is defined else 0 }} packages."
+
+  rescue:
+    - name: Capture Role Failure
+      ansible.builtin.set_fact:
+        update_status: "FAILED"
+        update_detail: "{{ ansible_failed_result.msg | default('DNF transaction failed') }}"
+
+  always:
+    - name: Restore original repositories
+      ansible.builtin.shell: mv /etc/yum.repos.d/temp/* /etc/yum.repos.d/
+      ignore_errors: true
+
+    - name: Cleanup temp directory
+      ansible.builtin.file:
+        path: /etc/yum.repos.d/temp
+        state: absent
+      ignore_errors: true

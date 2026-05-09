@@ -1,0 +1,72 @@
+---
+- name: Proactive DNS Recovery and System Update
+  hosts: all
+  gather_facts: false
+  serial: "100%"
+
+  tasks:
+    - name: Connectivity and DNS Verification
+      block:
+        - name: 1. Verify Connectivity via IP (ansible_host)
+          ansible.builtin.ping:
+          register: ping_result
+
+        - name: 2. Query AD for existing DNS record
+          delegate_to: "{{ dns_dc }}"
+          ansible.windows.win_shell: |
+            $record = Get-DnsServerResourceRecord -ZoneName "{{ dns_zone }}" -Name "{{ inventory_hostname_short }}" -RRType A -ErrorAction SilentlyContinue
+            if ($record) {
+                $ip = $record.RecordData.IPv4Address.IPAddressToString
+                $ip.Trim()
+            } else {
+                Write-Output "NOT_FOUND"
+            }
+          register: ad_dns_check
+          become: true
+          become_method: runas
+          become_user: "Administrator"
+          vars:
+            ansible_connection: winrm
+            ansible_winrm_transport: kerberos
+            ansible_winrm_server_cert_validation: ignore
+
+        - name: 3. Identify DNS Status
+          ansible.builtin.set_fact:
+            dns_status: "{{ 'EXISTS' if 'NOT_FOUND' not in ad_dns_check.stdout else 'MISSING' }}"
+
+        - name: 4. Validate IP matches AD (if record exists)
+          ansible.builtin.fail:
+            msg: "CONFLICT: AD has '{{ ad_dns_check.stdout | trim }}', but Satellite says '{{ ansible_host | trim }}'"
+          when: 
+            - dns_status == 'EXISTS'
+            - (ansible_host | trim) != (ad_dns_check.stdout | trim)
+
+        - name: 5. Add Record if Missing
+          delegate_to: "{{ dns_dc }}"
+          ansible.windows.win_dns_record:
+            name: "{{ inventory_hostname_short }}"
+            zone: "{{ dns_zone }}"
+            type: "A"
+            value: "{{ ansible_host | trim }}"
+            state: present
+          become: true
+          become_method: runas
+          become_user: "Administrator"
+          vars:
+            ansible_connection: winrm
+            ansible_winrm_server_cert_validation: ignore
+          when: dns_status == 'MISSING'
+
+    - name: Execute Patching Role
+      ansible.builtin.include_role:
+        name: update_systems
+      when: dns_status != 'FAILED' # Skips only if a conflict was found
+
+    - name: Generate Final Summary Report
+      run_once: true
+      delegate_to: localhost
+      ansible.builtin.debug:
+        msg: >-
+          {% for host in ansible_play_batch %}
+          {{ host }}: [{{ hostvars[host].update_status | default('SKIPPED') }}] - {{ hostvars[host].update_detail | default('No data') }}
+          {% endfor %}
